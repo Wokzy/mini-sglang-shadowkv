@@ -1,10 +1,9 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING, List
-
-import json
 
 import torch
 from minisgl.distributed import DistributedInfo
@@ -14,6 +13,7 @@ if TYPE_CHECKING:
     from minisgl.models import ModelConfig
 
 from minisgl.attention import ShadowKVConfig
+from minisgl.kernel.kvquant import KIVIConfig
 
 
 @dataclass(frozen=False)
@@ -36,6 +36,7 @@ class EngineConfig:
 
     additional_config_path: str | None = None
     shadowkv_config: ShadowKVConfig | None = None
+    kivi_config: KIVIConfig | None = None
 
     def __post_init__(self):
         if self.additional_config_path is not None:
@@ -46,6 +47,27 @@ class EngineConfig:
                 shadowkv_config_dict := additional_config_dict.get("shadowkv_config", None)
             ) is not None:
                 self.shadowkv_config = ShadowKVConfig.from_dict(shadowkv_config_dict)
+            if (kivi_dict := additional_config_dict.get("kivi_config")) is not None:
+                self.kivi_config = KIVIConfig.from_dict(kivi_dict)
+
+        if self.kivi_config is not None and self.kivi_config.enabled:
+            if self.shadowkv_config is not None and self.shadowkv_config.enabled:
+                raise ValueError("KIVI and ShadowKV cannot be enabled simultaneously")
+            if self.attention_backend not in ("auto", "kivi"):
+                raise ValueError("KIVI requires --attention-backend auto or kivi")
+            if self.page_size != 1:
+                raise ValueError("KIVI currently requires page_size=1")
+            if self.dtype not in (torch.float16, torch.bfloat16):
+                raise ValueError("KIVI requires float16 or bfloat16 activations")
+            self.kivi_config.validate_model(self.model_config)
+            self.attention_backend = "kivi"
+            if hasattr(self, "cache_type") and self.cache_type != "naive":
+                from minisgl.utils import init_logger
+
+                init_logger(__name__).warning(
+                    "KIVI uses request-local groups; selecting naive prefix cache"
+                )
+                self.cache_type = "naive"
 
     @cached_property
     def hf_config(self):

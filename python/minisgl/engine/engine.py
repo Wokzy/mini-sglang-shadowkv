@@ -4,7 +4,7 @@ from datetime import timedelta
 from typing import Any, Dict, NamedTuple, Tuple
 
 import torch
-from minisgl.attention import create_attention_backend, ShadowKVConfig, ShadowKVPool
+from minisgl.attention import ShadowKVPool, create_attention_backend
 from minisgl.core import Batch, Context, Req, set_global_ctx
 from minisgl.distributed import destroy_distributed, enable_pynccl_distributed, set_tp_info
 from minisgl.kvcache import create_kvcache_pool
@@ -54,11 +54,21 @@ class Engine:
         # ======================= KV cache initialization ========================
         self.num_pages = self._determine_num_pages(init_free_memory, config)
         num_tokens = self.num_pages * config.page_size
-        
 
         assert config.page_size == 1
 
-        if config.shadowkv_config is not None and config.shadowkv_config.enabled:
+        if config.kivi_config is not None and config.kivi_config.enabled:
+            from minisgl.kernel.kvquant import KIVIPool
+
+            self.ctx.kv_cache = self.kv_cache = KIVIPool(
+                config.kivi_config,
+                config.model_config,
+                config.max_running_req,
+                config.max_seq_len,
+                self.device,
+                self.dtype,
+            )
+        elif config.shadowkv_config is not None and config.shadowkv_config.enabled:
             self.ctx.kv_cache = ShadowKVPool(
                 config=config.shadowkv_config,
                 model_config=config.model_config,
@@ -70,12 +80,12 @@ class Engine:
             self.ctx.shadowkv_enabled = True
         else:
             self.ctx.kv_cache = self.kv_cache = create_kvcache_pool(
-            model_config=config.model_config,
-            num_pages=self.num_pages + 1,  # +1 for dummy page
-            page_size=config.page_size,
-            device=self.device,
-            dtype=self.dtype,
-        )
+                model_config=config.model_config,
+                num_pages=self.num_pages + 1,  # +1 for dummy page
+                page_size=config.page_size,
+                device=self.device,
+                dtype=self.dtype,
+            )
 
         # ======================= Page table initialization ========================
         # NOTE: 1. aligned to 128 bytes; 2. store raw locations instead of pages
@@ -162,6 +172,78 @@ class Engine:
 
     def _determine_num_pages(self, old_free_memory: int, config: EngineConfig) -> int:
         new_free_memory = self._sync_get_memory()[1]
+        if config.kivi_config is not None and config.kivi_config.enabled:
+            heads = div_even(
+                config.model_config.num_kv_heads, config.tp_info.size, allow_replicate=True
+            )
+            size = config.kivi_config.cache_bytes(
+                config.model_config,
+                config.max_running_req,
+                config.max_seq_len,
+                heads,
+                config.dtype,
+            )
+            model_memory = old_free_memory - new_free_memory
+            available = int(config.memory_ratio * old_free_memory) - model_memory
+            from .graph import _determine_cuda_graph_bs
+
+            graph_bs = _determine_cuda_graph_bs(
+                config.cuda_graph_bs, config.cuda_graph_max_bs, old_free_memory
+            )
+            graph_limit = min(
+                config.max_running_req,
+                config.cuda_graph_max_bs
+                if config.cuda_graph_max_bs is not None
+                else config.max_running_req,
+            )
+            config.cuda_graph_bs = sorted({bs for bs in graph_bs if 0 < bs <= graph_limit})
+            # Greedy prefill has at most one partial prompt: a partial chunk
+            # consumes the remaining token budget. A continuation plus all new
+            # prompts therefore materializes at most max_seq_len + forward_len.
+            prefill_tokens = min(
+                config.max_running_req * config.max_seq_len,
+                config.max_seq_len + config.max_forward_len,
+            )
+            prefill_scratch = (
+                2 * prefill_tokens * heads * config.model_config.head_dim * config.dtype.itemsize
+            )
+            from minisgl.kernel.kvquant.decode import optimized_decode_supported
+
+            qo_heads = div_even(config.model_config.num_qo_heads, config.tp_info.size)
+            splits = min(32, (config.max_seq_len + 255) // 256)
+            logit_length = (
+                (config.max_seq_len + 255) // 256 * 256
+                if optimized_decode_supported(
+                    config.dtype, config.model_config.head_dim, self.device
+                )
+                else 0
+            )
+            decode_per_req = (
+                qo_heads * (splits * (config.model_config.head_dim + 1) + logit_length) * 4
+            )
+            graph_scratch = max(config.cuda_graph_bs, default=0) * decode_per_req
+            eager_scratch = config.max_running_req * decode_per_req
+            # Graph-pool scratch remains resident during eager execution.
+            # Standard-pool prefill and eager decode scratch can be reused, but
+            # reserve for eager/warmup decode even when graphs are disabled.
+            # The extra allowance includes FlashInfer's workspace and model
+            # intermediates / CUDA graph allocator overhead.
+            reserve = 512 * 1024**2 + max(prefill_scratch, eager_scratch) + graph_scratch
+            logger.info(f"KIVI workspace reservation: {mem_GB(reserve)}")
+            if size + reserve > available:
+                raise ValueError(
+                    f"KIVI cache needs {mem_GB(size)} plus {mem_GB(reserve)} workspace; reduce "
+                    "--max-running-requests or --max-seq-len-override"
+                )
+            pages = (
+                config.num_page_override
+                if config.num_page_override is not None
+                else config.max_running_req * config.max_seq_len
+            )
+            if pages < config.max_seq_len:
+                raise ValueError("KIVI --num-pages must be at least max_seq_len")
+            logger.info(f"KIVI persistent cache: {mem_GB(size)}; logical token budget: {pages}")
+            return pages
         cache_per_page = (
             2  # key + value
             * config.model_config.head_dim
@@ -233,6 +315,11 @@ def _align_up_32(num: int) -> int:
 def _adjust_config(config: EngineConfig):
     def override(attr: str, value: Any):  # this is dangerous, use with caution
         object.__setattr__(config, attr, value)
+
+    if config.attention_backend == "kivi" and not (
+        config.kivi_config is not None and config.kivi_config.enabled
+    ):
+        raise ValueError("The kivi backend requires an enabled kivi_config")
 
     if config.attention_backend == "auto":
         backend = "trtllm" if is_sm100_supported() else ("fa,fi" if is_sm90_supported() else "fi")

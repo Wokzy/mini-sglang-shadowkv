@@ -36,6 +36,7 @@ class PrefillAdder:
     cache_manager: CacheManager
     table_manager: TableManager
     counter: int = 0
+    batched_chunked: bool = False
 
     def _try_allocate_one(self, req: PendingReq) -> Tuple[BaseCacheHandle, int] | None:
         if self.table_manager.available_size == 0:
@@ -98,18 +99,17 @@ class PrefillAdder:
         # if pending_req.input_len > self.token_budget:
         #     return None
 
-        if self.counter > 0:
+        if self.counter > 0 and not self.batched_chunked:
             return None
 
-        assert not pending_req.chunked_req
-
-        # if chunked_req := pending_req.chunked_req:
-        #     return self._add_one_req(
-        #         pending_req=pending_req,
-        #         cache_handle=chunked_req.cache_handle,
-        #         table_idx=chunked_req.table_idx,
-        #         cached_len=chunked_req.cached_len,
-        #     )
+        if chunked_req := pending_req.chunked_req:
+            assert self.batched_chunked
+            return self._add_one_req(
+                pending_req=pending_req,
+                cache_handle=chunked_req.cache_handle,
+                table_idx=chunked_req.table_idx,
+                cached_len=chunked_req.cached_len,
+            )
 
         if resource := self._try_allocate_one(pending_req):
             cache_handle, table_idx = resource
@@ -130,6 +130,7 @@ class PrefillManager:
     table_manager: TableManager
     decode_manager: DecodeManager
     pending_list: List[PendingReq] = field(default_factory=list)
+    batched_chunked: bool = False
 
     def add_one_req(self, req: UserMsg) -> None:
         self.pending_list.append(PendingReq(req.uid, req.input_ids, req.sampling_params))
@@ -144,6 +145,7 @@ class PrefillManager:
             reserved_size=self.decode_manager.inflight_tokens,
             cache_manager=self.cache_manager,
             table_manager=self.table_manager,
+            batched_chunked=self.batched_chunked,
         )
         reqs: List[Req] = []
         chunked_list: List[PendingReq] = []

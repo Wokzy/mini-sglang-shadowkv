@@ -1,0 +1,9 @@
+{
+  "kivi_config": {
+    "enabled": true,
+    "k_bits": 4,
+    "v_bits": 4,
+    "group_size": 32,
+    "residual_length": 128
+  }
+}

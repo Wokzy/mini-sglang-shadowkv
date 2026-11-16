@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, List, NamedTuple, NoReturn, Set, Tuple, TypeAlias
+from weakref import WeakSet
 
 import torch
 from minisgl.core import Batch, Req
@@ -61,11 +62,17 @@ class Scheduler(SchedulerIOMixin):
         )
         self.decode_manager = DecodeManager(config.page_size)
         self.prefill_manager = PrefillManager(
-            self.cache_manager, self.table_manager, self.decode_manager
+            self.cache_manager,
+            self.table_manager,
+            self.decode_manager,
+            batched_chunked=config.kivi_config is not None and config.kivi_config.enabled,
         )
 
         # some alias for easy access
         self.finished_reqs: Set[Req] = set()
+        # Outstanding overlap results may arrive after abort/EOS retirement.
+        # Weak references retain the tombstone only while a result can own Req.
+        self.retired_reqs: WeakSet[Req] = WeakSet()
         self.tokenizer = load_tokenizer(config.model_path)
         self.eos_token_id = self.tokenizer.eos_token_id
         self.token_pool = self.table_manager.token_pool
@@ -145,7 +152,7 @@ class Scheduler(SchedulerIOMixin):
         new_finished_reqs: Set[Req] = set()
         with self.cache_manager.lazy_free_region():
             for i, req in enumerate(batch.reqs):
-                if isinstance(req, ChunkedReq):
+                if isinstance(req, ChunkedReq) or req in self.retired_reqs:
                     continue
                 next_token = next_tokens_cpu[i]
                 req.append_host(next_token.unsqueeze(0))
@@ -198,6 +205,9 @@ class Scheduler(SchedulerIOMixin):
             raise NotImplementedError
 
     def _free_req_resources(self, req: Req) -> None:
+        if req in self.retired_reqs:
+            return
+        self.retired_reqs.add(req)
         self.table_manager.free(req.table_idx)
         self.cache_manager.cache_req(req, finished=True)
 
@@ -226,6 +236,11 @@ class Scheduler(SchedulerIOMixin):
         )
 
     def _schedule_next_batch(self) -> ForwardInput | None:
+        # A retired slot may still have a lookahead write on the engine stream.
+        # Order new prompt copies after that write before reusing its token row.
+        # This is a GPU dependency, not a host synchronization.
+        if self.prefill_manager.runnable:
+            torch.cuda.current_stream(self.device).wait_stream(self.engine.stream)
         # TODO: support other policies: e.g. DECODE first
         batch = (
             self.prefill_manager.schedule_next_batch(self.prefill_budget)
@@ -238,6 +253,10 @@ class Scheduler(SchedulerIOMixin):
         batch.input_ids = self.token_pool[input_mapping]
         forward_output = self.engine.forward_batch(batch, sample_args)
         self.token_pool[output_mapping] = forward_output.next_tokens_gpu
+        # output_mapping is allocated on the scheduler stream but consumed by
+        # this engine-stream write. Keep ForwardInput alive until that use ends,
+        # not merely until the earlier next-token D2H copy finishes.
+        forward_output.copy_done_event.record(self.engine.stream)
         self.decode_manager.filter_reqs(forward_input.batch.reqs)
         return forward_output
 
